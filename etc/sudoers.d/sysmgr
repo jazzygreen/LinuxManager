@@ -1,0 +1,54 @@
+# sysmgr — what the web server may run as root. Replaces "www-data ALL=(ALL) NOPASSWD: ALL".
+# Installed by install.sh to /etc/sudoers.d/sysmgr (0440), which checks it with visudo first.
+#
+# Written to work with both classic sudo and sudo-rs (the default sudo from Ubuntu 25.10):
+#   - the only wildcard used in arguments is a lone * as the LAST argument ("any further arguments");
+#     sudo-rs rejects patterns such as /dev/* or sysmgr-* inside the argument list
+#   - no Defaults lines; sudo-rs does not know requiretty and it is off by default anyway
+# Anything that needs a pattern-checked argument (a device, a mountpoint, a unit name) goes through
+# sysmgr-helper, which validates it itself.
+
+Cmnd_Alias SYSMGR_HELPER = /usr/local/sbin/sysmgr-helper paths, /usr/local/sbin/sysmgr-helper isdir *, \
+                           /usr/local/sbin/sysmgr-helper write *, \
+                           /usr/local/sbin/sysmgr-helper zfs-param *, \
+                           /usr/local/sbin/sysmgr-helper apt *, \
+                           /usr/local/sbin/sysmgr-helper compose-write *, \
+                           /usr/local/sbin/sysmgr-helper compose-link *, /usr/local/sbin/sysmgr-helper compose-move *, \
+                           /usr/local/sbin/sysmgr-helper compose-mkdir *, \
+                           /usr/local/sbin/sysmgr-helper unit-write *, /usr/local/sbin/sysmgr-helper unit-remove *, \
+                           /usr/local/sbin/sysmgr-helper unit *, /usr/local/sbin/sysmgr-helper unit-logs *, \
+                           /usr/local/sbin/sysmgr-helper smart *, \
+                           /usr/local/sbin/sysmgr-helper mount *, /usr/local/sbin/sysmgr-helper umount *
+
+Cmnd_Alias SYSMGR_READ   = /usr/sbin/dmidecode -s *, \
+                           /usr/sbin/zpool list *, /usr/sbin/zpool status *, /usr/sbin/zpool import, \
+                           /usr/sbin/zfs list *, \
+                           /usr/bin/pdbedit -L, /usr/bin/smbstatus -j, /usr/bin/smbstatus -b, /usr/bin/smbstatus -S, \
+                           /opt/dell/srvadmin/bin/omreport chassis *
+
+Cmnd_Alias SYSMGR_ZFS    = /usr/sbin/zpool scrub *, /usr/sbin/zpool clear *, \
+                           /usr/sbin/zpool import -d /dev/disk/by-id -f *, /usr/sbin/zpool export -f *, \
+                           /usr/sbin/zpool create *, \
+                           /usr/sbin/zfs mount -a
+
+Cmnd_Alias SYSMGR_USERS  = /usr/sbin/useradd *, /usr/sbin/userdel -r *, \
+                           /usr/bin/smbpasswd -s -a *, /usr/bin/smbpasswd -x *, \
+                           /usr/sbin/groupadd zfs
+
+Cmnd_Alias SYSMGR_SVC    = /usr/bin/systemctl reload smbd, /usr/bin/systemctl restart smbd, \
+                           /usr/bin/systemctl reload apache2, \
+                           /usr/sbin/netplan generate, /usr/sbin/netplan apply, \
+                           /usr/bin/timedatectl set-timezone *
+
+Cmnd_Alias SYSMGR_DOCKER = /usr/bin/docker version *, /usr/bin/docker ps *, /usr/bin/docker images *, \
+                           /usr/bin/docker stats --no-stream *, /usr/bin/docker system df *, \
+                           /usr/bin/docker logs *, /usr/bin/docker inspect *, \
+                           /usr/bin/docker start *, /usr/bin/docker stop *, /usr/bin/docker restart *, \
+                           /usr/bin/docker rm -f *, /usr/bin/docker rmi *, /usr/bin/docker pull *, \
+                           /usr/bin/docker update --cpus *, \
+                           /usr/bin/docker system prune -f, \
+                           /usr/bin/docker compose ls *, /usr/bin/docker compose --project-directory *
+
+Cmnd_Alias SYSMGR_POWER  = /usr/sbin/shutdown -r *, /usr/sbin/shutdown -P *, /usr/sbin/shutdown -c
+
+www-data ALL=(root) NOPASSWD: SYSMGR_HELPER, SYSMGR_READ, SYSMGR_ZFS, SYSMGR_USERS, SYSMGR_SVC, SYSMGR_POWER, SYSMGR_DOCKER

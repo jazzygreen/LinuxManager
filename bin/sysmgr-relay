@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""
+sysmgr-relay — runs the admin panel's commands outside the web server's sandbox.
+
+Why this exists: from Ubuntu 26.04 the apache2 service is sandboxed by systemd. Inside that sandbox
+/etc/sudoers is hidden (so sudo refuses everything), most of /proc is hidden (no meminfo/cpuinfo),
+/dev has no disks, and mounts made there are invisible to the rest of the system. The panel's PHP
+therefore hands each command to this small service over a Unix socket and gets the result back.
+
+It is NOT a privilege boundary of its own and does not run as root: it runs as the web user and
+executes `sudo -n <command>`, so /etc/sudoers.d/sysmgr remains the one list of what may run as root.
+Besides sudo it only runs the handful of read-only tools in PLAIN and reads the files in READABLE.
+
+Protocol (one request per connection, both directions JSON, client half-closes after sending):
+  {"op":"run",  "argv":[...], "stdin":str|null, "timeout":secs} -> {"code":int,"out":str,"err":str}
+  {"op":"read", "path":"/proc/meminfo"}                         -> {"data":str}
+  {"op":"job",  "steps":[[argv],...], "log":"/path/x.log"}      -> {"ok":true}   (runs detached)
+  {"op":"ping"}                                                 -> {"ok":true,"uid":int}
+Errors come back as {"error":"..."}.
+"""
+import json
+import os
+import signal
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+SOCK = os.environ.get("SYSMGR_RELAY", "/run/sysmgr/relay.sock")
+PATH_DIRS = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+ENV = {"LC_ALL": "C", "PATH": ":".join(PATH_DIRS)}
+MAX_REQUEST = 8 * 1024 * 1024
+MAX_TIMEOUT = 900
+
+# Unprivileged, read-only commands the panel uses. Value = allowed first argument (None = any).
+PLAIN = {
+    "lsblk": None, "id": None, "which": None, "free": None,
+    "getent": {"passwd", "group"},
+    "top": {"-b"},
+    "ip": {"-j", "route"},
+    "systemctl": {"show", "status", "is-active"},
+    "timedatectl": {"show"},
+    "busctl": {"get-property"},
+    "dpkg-query": {"-W"},
+    "apt": {"list"},
+    "testparm": {"-s"},
+    "sysmgr-helper": {"paths"},
+}
+READABLE = {"/proc/meminfo", "/proc/cpuinfo", "/proc/stat", "/proc/uptime", "/proc/loadavg",
+            "/proc/spl/kstat/zfs/arcstats"}
+
+JOBS = []
+JOBS_LOCK = threading.Lock()
+
+
+def check_argv(argv):
+    """Return None if this command may be run, else the reason it may not."""
+    if not isinstance(argv, list) or not argv or len(argv) > 256:
+        return "argv must be a non-empty list"
+    if not all(isinstance(a, str) and "\0" not in a for a in argv):
+        return "argv must be strings"
+    if argv[0] == "sudo":
+        # Root commands: sudo decides, from /etc/sudoers.d/sysmgr. Non-interactive only, no sudo options.
+        if len(argv) < 3 or argv[1] != "-n" or argv[2].startswith("-"):
+            return "sudo must be called as: sudo -n <command> ..."
+        return None
+    name = os.path.basename(argv[0])
+    if "/" in argv[0] and (not os.path.isabs(argv[0]) or os.path.dirname(os.path.normpath(argv[0])) not in PATH_DIRS):
+        return "command path not allowed: " + argv[0]
+    if name not in PLAIN:
+        return "command not allowed without sudo: " + name
+    allowed = PLAIN[name]
+    if allowed is not None and (len(argv) < 2 or argv[1] not in allowed):
+        return "arguments not allowed for " + name
+    return None
+
+
+def run(argv, stdin, timeout):
+    try:
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env=ENV, cwd="/", start_new_session=True)
+    except OSError as e:
+        return {"code": 127, "out": "", "err": "could not start %s: %s" % (argv[0], e.strerror)}
+    try:
+        out, err = p.communicate(None if stdin is None else stdin.encode("utf-8", "surrogateescape"), timeout)
+        code = p.returncode
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        out, err = p.communicate()
+        err += ("\n(timed out after %ds)" % timeout).encode()
+        code = 124
+    return {"code": code, "out": out.decode("utf-8", "replace"), "err": err.decode("utf-8", "replace")}
+
+
+def start_job(steps, log):
+    if not isinstance(steps, list) or not steps or len(steps) > 8:
+        return {"error": "steps must be a short list of commands"}
+    for s in steps:
+        why = check_argv(s)
+        if why:
+            return {"error": why}
+    # The log must be a plain *.log file in a directory this user owns (the panel's data directory).
+    if (not isinstance(log, str) or not os.path.isabs(log) or ".." in log or not log.endswith(".log")
+            or os.path.islink(log)):
+        return {"error": "bad log path"}
+    try:
+        if os.stat(os.path.dirname(log)).st_uid != os.getuid():
+            return {"error": "log directory is not owned by the relay user"}
+        logf = open(log, "ab", buffering=0)
+    except OSError as e:
+        return {"error": "cannot open log: %s" % e.strerror}
+    with logf:
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--job"], stdin=subprocess.PIPE,
+                             stdout=logf, stderr=logf, env=ENV, cwd="/", start_new_session=True)
+    p.stdin.write(json.dumps(steps).encode())
+    p.stdin.close()
+    with JOBS_LOCK:
+        JOBS.append(p)
+    return {"ok": True}
+
+
+def job_main():
+    """Detached child: run the steps in order, output already goes to the log on fd 1/2."""
+    steps = json.loads(sys.stdin.read())
+    code = 0
+    for argv in steps:
+        try:
+            code = subprocess.call(argv, stdin=subprocess.DEVNULL, env=ENV, cwd="/")
+        except OSError as e:
+            os.write(1, ("could not start %s: %s\n" % (argv[0], e.strerror)).encode())
+            code = 127
+        if code != 0:
+            break
+    os.write(1, ("### done (exit %d) %s\n" % (code, time.strftime("%H:%M:%S"))).encode())
+    return code
+
+
+def handle_request(req):
+    op = req.get("op")
+    if op == "ping":
+        return {"ok": True, "uid": os.getuid()}
+    if op == "run":
+        why = check_argv(req.get("argv"))
+        if why:
+            return {"error": why}
+        stdin = req.get("stdin")
+        if stdin is not None and not isinstance(stdin, str):
+            return {"error": "stdin must be text"}
+        try:
+            timeout = max(1, min(MAX_TIMEOUT, int(req.get("timeout") or 60)))
+        except (TypeError, ValueError):
+            timeout = 60
+        return run(req["argv"], stdin, timeout)
+    if op == "read":
+        path = req.get("path")
+        if path not in READABLE:
+            return {"error": "file not allowed"}
+        try:
+            with open(path, "r", errors="replace") as f:
+                return {"data": f.read()}
+        except OSError as e:
+            return {"error": e.strerror}
+    if op == "job":
+        return start_job(req.get("steps"), req.get("log"))
+    return {"error": "unknown op"}
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        with JOBS_LOCK:                       # reap finished jobs
+            JOBS[:] = [j for j in JOBS if j.poll() is None]
+        conn = self.request
+        try:
+            _pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+            if uid not in (os.getuid(), 0):
+                res = {"error": "not allowed for uid %d" % uid}
+            else:
+                conn.settimeout(30)
+                buf = b""
+                while len(buf) <= MAX_REQUEST:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                req = json.loads(buf.decode("utf-8", "surrogateescape"))
+                res = handle_request(req) if isinstance(req, dict) else {"error": "bad request"}
+                conn.settimeout(None)
+        except (ValueError, OSError) as e:
+            res = {"error": "bad request: %s" % e}
+        try:
+            conn.sendall(json.dumps(res).encode("utf-8", "replace"))
+        except OSError:
+            pass
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def call(req, timeout=30):
+    """Client side, used by --selftest."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(SOCK)
+    s.sendall(json.dumps(req).encode())
+    s.shutdown(socket.SHUT_WR)
+    buf = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    return json.loads(buf.decode())
+
+
+def selftest():
+    """Run as the web user by install.sh: can we reach the relay, and does sudo let the helper run?"""
+    try:
+        if not call({"op": "ping"}).get("ok"):
+            print("relay did not answer the ping")
+            return 1
+    except OSError as e:
+        print("cannot reach the relay at %s: %s" % (SOCK, e))
+        return 1
+    r = call({"op": "run", "argv": ["sudo", "-n", "/usr/local/sbin/sysmgr-helper", "paths"], "timeout": 20})
+    if r.get("code") != 0:
+        print("relay is up, but sudo refused the helper: %s" % (r.get("err") or r.get("error") or r).strip())
+        return 1
+    r = call({"op": "read", "path": "/proc/meminfo"})
+    if "data" not in r:
+        print("relay is up, but could not read /proc/meminfo: %s" % r.get("error"))
+        return 1
+    print("relay OK: reachable, sudo allows the helper, /proc is readable")
+    return 0
+
+
+def main():
+    if "--job" in sys.argv:
+        sys.exit(job_main())
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
+    os.makedirs(os.path.dirname(SOCK), mode=0o750, exist_ok=True)
+    try:
+        os.unlink(SOCK)
+    except FileNotFoundError:
+        pass
+    old = os.umask(0o177)                     # socket is 0600: only this user (and root) may connect
+    try:
+        server = Server(SOCK, Handler)
+    finally:
+        os.umask(old)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

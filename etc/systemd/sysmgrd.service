@@ -1,0 +1,21 @@
+# sysmgr command relay — installed by install.sh to /etc/systemd/system/sysmgrd.service
+# Runs as the web user, deliberately with no sandboxing: it exists so the panel's commands run in the
+# normal system view (real /proc, /dev, mounts and sudoers) rather than inside Apache's sandbox.
+[Unit]
+Description=sysmgr command relay (runs the admin panel's commands outside the web server sandbox)
+After=network.target
+
+[Service]
+Type=simple
+User=@WEB_USER@
+Group=@WEB_USER@
+RuntimeDirectory=sysmgr
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/python3 /usr/local/lib/sysmgr/sysmgr-relay
+Restart=on-failure
+RestartSec=2
+# Leave long jobs (docker pull, compose up) running if the relay itself is restarted.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

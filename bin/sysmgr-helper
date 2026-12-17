@@ -1,0 +1,242 @@
+#!/bin/bash
+# sysmgr-helper — the only path by which the web UI writes root-owned config.
+# Installed to /usr/local/sbin/sysmgr-helper (root:root 0755) and allowed via sudoers.
+# Targets are fixed here on purpose: the caller chooses a key, never a path.
+set -euo pipefail
+
+declare -A TARGET=(
+  [samba-shares]=/etc/samba/shares.conf
+  [cron]=/etc/cron.d/sysmgr
+  [netplan]=/etc/netplan/99-sysmgr.yaml
+  [zfs-modprobe]=/etc/modprobe.d/zfs.conf
+)
+declare -A MODE=(
+  [samba-shares]=0644
+  [cron]=0644
+  [netplan]=0600
+  [zfs-modprobe]=0644
+)
+
+# Where compose stacks live (one sub-directory per stack). Override in /etc/sysmgr.conf: COMPOSE_ROOT=/mnt/tank/docker
+COMPOSE_ROOT=/opt/stacks
+# The Mounts page may only mount under here. Override in /etc/sysmgr.conf: MOUNT_ROOT=/media
+MOUNT_ROOT=/mnt
+[[ -r /etc/sysmgr.conf ]] && . /etc/sysmgr.conf
+MOUNT_ROOT="${MOUNT_ROOT%/}"
+
+need_root()  { [[ $EUID -eq 0 ]] || { echo "must run as root (via sudo)" >&2; exit 4; }; }
+# A real block device under /dev, nothing clever in the path.
+check_dev()  { [[ "$1" =~ ^/dev/[A-Za-z0-9/_-]+$ && "$1" != *..* && -b "$1" ]] || { echo "not a block device: $1" >&2; exit 3; }; }
+check_unit() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "bad unit name" >&2; exit 3; }; }
+
+APT_LOG=/var/log/sysmgr/apt.log
+APT_UNIT=sysmgrjob-apt.service
+
+usage() { echo "usage: $0 paths | write <key> (content on stdin) | zfs-param <name> <int> | apt update|upgrade|full-upgrade|autoremove|clear | compose-write <stack> (yaml on stdin) | compose-link|compose-move <stack> <dir> | compose-mkdir <stack> <rel> | unit-write <name> (unit on stdin) | unit-remove <name> | unit start|stop|restart|enable|disable <name> | unit-logs <name> [lines] | smart <device> | mount <device> <mountpoint> [fstype] | umount <device>" >&2; exit 2; }
+
+case "${1:-}" in
+  paths)
+    for k in "${!TARGET[@]}"; do echo "$k=${TARGET[$k]}"; done | sort
+    echo "compose-root=$COMPOSE_ROOT"
+    echo "mount-root=$MOUNT_ROOT"
+    ;;
+
+  # --- commands that take a device, mountpoint or unit name ---------------------------------------
+  # These used to be sudoers rules with wildcards in the arguments (/dev/*, sysmgr-*). sudo-rs, the
+  # default sudo from Ubuntu 25.10, rejects those, so the argument checks live here instead.
+
+  smart)
+    # smart <device> → smartctl JSON. smartctl's exit status carries health bits, so pass it through.
+    need_root; check_dev "${2:-}"
+    exec smartctl -j -iAH "$2"
+    ;;
+
+  mount)
+    # mount <device> <mountpoint under $MOUNT_ROOT> [fstype]
+    need_root; check_dev "${2:-}"
+    target="${3:-}"; target="${target%/}"; fstype="${4:-}"
+    [[ "$target" == "$MOUNT_ROOT"/* && "$target" != *..* && "${target#"$MOUNT_ROOT"/}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] \
+      || { echo "mountpoint must be under $MOUNT_ROOT" >&2; exit 3; }
+    [[ -z "$fstype" || "$fstype" =~ ^[a-z0-9]+$ ]] || { echo "bad filesystem type" >&2; exit 3; }
+    mkdir -p "$target"
+    if [[ -n "$fstype" ]]; then mount -t "$fstype" "$2" "$target"; else mount "$2" "$target"; fi
+    echo "mounted $2 on $target"
+    ;;
+
+  umount)
+    # umount <device> — only if every place it is mounted is under $MOUNT_ROOT
+    need_root; check_dev "${2:-}"
+    where="$(findmnt -rn -o TARGET -S "$2" || true)"
+    [[ -n "$where" ]] || { echo "$2 is not mounted" >&2; exit 3; }
+    while IFS= read -r t; do
+      [[ "$t" == "$MOUNT_ROOT"/* ]] || { echo "$2 is mounted at $t, outside $MOUNT_ROOT — not touching it" >&2; exit 3; }
+    done <<< "$where"
+    umount "$2"
+    echo "unmounted $2"
+    ;;
+
+  unit)
+    # unit start|stop|restart|enable|disable <name> → systemctl on sysmgr-<name>.service
+    need_root
+    case "${2:-}" in start|stop|restart|enable|disable) ;; *) usage ;; esac
+    check_unit "${3:-}"
+    exec systemctl "$2" "sysmgr-$3.service"
+    ;;
+
+  unit-logs)
+    # unit-logs <name> [lines] → journal for sysmgr-<name>.service
+    need_root; check_unit "${2:-}"
+    lines="${3:-200}"
+    [[ "$lines" =~ ^[0-9]{1,4}$ ]] || lines=200
+    exec journalctl -u "sysmgr-$2.service" -n "$lines" --no-pager -o short-iso --no-hostname
+    ;;
+
+  compose-write)
+    # compose-write <stack>  (file content on stdin) → $COMPOSE_ROOT/<stack>/compose.yaml
+    name="${2:-}"
+    [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || { echo "bad stack name" >&2; exit 3; }
+    [[ $EUID -eq 0 ]] || { echo "must run as root (via sudo)" >&2; exit 4; }
+    dir="$COMPOSE_ROOT/$name"
+    mkdir -p "$dir"
+    dest="$dir/compose.yaml"
+    for f in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do [[ -f "$dir/$f" ]] && { dest="$dir/$f"; break; }; done
+    tmp="$(mktemp "${dest}.XXXXXX")"
+    cat > "$tmp"
+    [[ -f "$dest" ]] && cp -p "$dest" "$dest.bak"
+    chmod 0644 "$tmp"; chown root:root "$tmp"
+    mv -f "$tmp" "$dest"
+    echo "wrote $dest"
+    ;;
+
+  compose-link|compose-move)
+    # compose-link <stack> <existing-dir>  → symlink $COMPOSE_ROOT/<stack> to it (data folders stay put)
+    # compose-move <stack> <existing-dir>  → move the whole folder under $COMPOSE_ROOT/<stack>
+    name="${2:-}"; src="${3:-}"
+    [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || { echo "bad stack name" >&2; exit 3; }
+    [[ $EUID -eq 0 ]] || { echo "must run as root (via sudo)" >&2; exit 4; }
+    [[ "$src" == /* ]] || { echo "path must be absolute" >&2; exit 3; }
+    src="$(realpath -e "$src" 2>/dev/null)" || { echo "folder not found: ${3:-}" >&2; exit 3; }
+    [[ -d "$src" ]] || { echo "not a folder: $src" >&2; exit 3; }
+    [[ "$(tr -cd / <<<"$src" | wc -c)" -ge 2 ]] || { echo "refusing to use a top-level directory" >&2; exit 3; }
+    case "$src" in /|/etc*|/usr*|/bin*|/sbin*|/lib*|/boot*|/proc*|/sys*|/dev*|/run*|/var/lib*) echo "refusing system path $src" >&2; exit 3;; esac
+    found=""
+    for f in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do [[ -f "$src/$f" ]] && { found="$f"; break; }; done
+    [[ -n "$found" ]] || { echo "no compose file in $src" >&2; exit 3; }
+    dest="$COMPOSE_ROOT/$name"
+    [[ -e "$dest" || -L "$dest" ]] && { echo "$dest already exists" >&2; exit 3; }
+    [[ "$src" == "$(realpath -m "$COMPOSE_ROOT")"/* ]] && { echo "$src is already under $COMPOSE_ROOT" >&2; exit 3; }
+    mkdir -p "$COMPOSE_ROOT"
+    if [[ "$1" == compose-link ]]; then ln -s "$src" "$dest"; echo "linked $dest -> $src ($found)"
+    else mv "$src" "$dest"; echo "moved $src -> $dest ($found)"; fi
+    ;;
+
+  compose-mkdir)
+    # compose-mkdir <stack> <relative-path>  → create a bind-mount folder inside the stack dir
+    name="${2:-}"; rel="${3:-}"
+    [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || { echo "bad stack name" >&2; exit 3; }
+    [[ $EUID -eq 0 ]] || { echo "must run as root (via sudo)" >&2; exit 4; }
+    [[ "$rel" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]{0,200}$ && "$rel" != *..* ]] || { echo "bad relative path: $rel" >&2; exit 3; }
+    dir="$(realpath -e "$COMPOSE_ROOT/$name" 2>/dev/null)" || { echo "unknown stack" >&2; exit 3; }
+    mkdir -p "$dir/$rel" && echo "created $dir/$rel"
+    ;;
+
+  isdir)
+    # isdir <abs-path> → exit 0 if it is a directory (as root; www-data often can't traverse /home/*)
+    [[ $EUID -eq 0 ]] || { echo "must run as root (via sudo)" >&2; exit 4; }
+    [[ "${2:-}" == /* ]] && [[ -d "$2" ]]
+    ;;
+
+  unit-write)
+    # unit-write <name>  (unit text on stdin) → /etc/systemd/system/sysmgr-<name>.service + daemon-reload
+    name="${2:-}"
+    [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "bad unit name" >&2; exit 3; }
+    [[ $EUID -eq 0 ]] || { echo "must run as root (via sudo)" >&2; exit 4; }
+    dest="/etc/systemd/system/sysmgr-$name.service"
+    tmp="$(mktemp "${dest}.XXXXXX")"
+    cat > "$tmp"
+    grep -q '^ExecStart=/' "$tmp" || { rm -f "$tmp"; echo "unit has no absolute ExecStart" >&2; exit 3; }
+    chmod 0644 "$tmp"; chown root:root "$tmp"
+    mv -f "$tmp" "$dest"
+    systemctl daemon-reload
+    echo "wrote $dest"
+    ;;
+
+  unit-remove)
+    name="${2:-}"
+    [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "bad unit name" >&2; exit 3; }
+    [[ $EUID -eq 0 ]] || { echo "must run as root (via sudo)" >&2; exit 4; }
+    unit="sysmgr-$name.service"
+    systemctl stop "$unit" 2>/dev/null || true
+    systemctl disable "$unit" 2>/dev/null || true
+    rm -f "/etc/systemd/system/$unit"
+    systemctl daemon-reload
+    systemctl reset-failed "$unit" 2>/dev/null || true
+    echo "removed $unit"
+    ;;
+
+  write)
+    key="${2:-}"
+    [[ -n "${TARGET[$key]:-}" ]] || { echo "unknown target key: $key" >&2; exit 3; }
+    [[ $EUID -eq 0 ]] || { echo "must run as root (via sudo)" >&2; exit 4; }
+    dest="${TARGET[$key]}"
+    tmp="$(mktemp "${dest}.XXXXXX")"
+    cat > "$tmp"
+    # cron.d refuses files with a trailing line lacking a newline — make sure there is one
+    [[ -s "$tmp" && "$(tail -c1 "$tmp")" != "" ]] && echo >> "$tmp"
+    chmod "${MODE[$key]}" "$tmp"
+    chown root:root "$tmp"
+    mv -f "$tmp" "$dest"
+    echo "wrote $dest"
+    ;;
+
+  zfs-param)
+    name="${2:-}"; value="${3:-}"
+    [[ "$name" =~ ^[a-z0-9_]+$ ]] || { echo "bad parameter name" >&2; exit 3; }
+    [[ "$value" =~ ^-?[0-9]+$ ]] || { echo "value must be an integer" >&2; exit 3; }
+    f="/sys/module/zfs/parameters/$name"
+    [[ -f "$f" ]] || { echo "no such zfs parameter: $name" >&2; exit 3; }
+    [[ -w "$f" ]] || { echo "$name is read-only at runtime (needs reboot)" >&2; exit 5; }
+    echo "$value" > "$f"
+    echo "$name=$(cat "$f")"
+    ;;
+
+  apt)
+    # apt update|upgrade|full-upgrade|autoremove → start the job as its own transient systemd unit and return.
+    # It must NOT run inside the web server's cgroup: upgrading apache2/php restarts the web server, and
+    # systemd would then kill apt halfway through. Output is appended to $APT_LOG. `apt clear` empties the log.
+    [[ $EUID -eq 0 ]] || { echo "must run as root (via sudo)" >&2; exit 4; }
+    action="${2:-}"
+    case "$action" in update|upgrade|full-upgrade|autoremove|clear) ;; *) usage ;; esac
+    mkdir -p "$(dirname "$APT_LOG")"; chmod 0755 "$(dirname "$APT_LOG")"
+    touch "$APT_LOG"; chmod 0644 "$APT_LOG"
+    if systemctl is-active --quiet "$APT_UNIT"; then echo "an apt job is already running" >&2; exit 5; fi
+    if [[ "$action" == clear ]]; then : > "$APT_LOG"; echo "log cleared"; exit 0; fi
+    [[ "$(stat -c %s "$APT_LOG")" -gt 2000000 ]] && : > "$APT_LOG"
+    systemctl reset-failed "$APT_UNIT" 2>/dev/null || true
+    command -v systemd-run >/dev/null || { echo "systemd-run not found" >&2; exit 6; }
+    systemd-run --quiet --collect --unit="$APT_UNIT" --description="sysmgr apt $action" \
+      -p StandardOutput="append:$APT_LOG" -p StandardError="append:$APT_LOG" \
+      "$(readlink -f "$0")" apt-run "$action"
+    echo "started apt $action"
+    ;;
+
+  apt-run)
+    # the job itself — invoked by systemd-run above, not via sudo
+    [[ $EUID -eq 0 ]] || { echo "must run as root" >&2; exit 4; }
+    export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    opts=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+    echo "### $(date '+%F %T') apt ${2:-}"
+    rc=0
+    case "${2:-}" in
+      update)       apt-get update || rc=$? ;;
+      upgrade)      apt-get "${opts[@]}" upgrade || rc=$? ;;
+      full-upgrade) apt-get "${opts[@]}" full-upgrade || rc=$? ;;
+      autoremove)   apt-get "${opts[@]}" autoremove --purge || rc=$? ;;
+      *) usage ;;
+    esac
+    echo "### done (exit $rc) $(date '+%T')"
+    exit $rc
+    ;;
+
+  *) usage ;;
+esac
